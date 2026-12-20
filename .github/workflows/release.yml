@@ -126,12 +126,14 @@ jobs:
             } >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
+          cp app/build/outputs/apk/debug/app-debug.apk LASAK-CHAT-debug.apk
+          ls -lh LASAK-CHAT-debug.apk
 
       - name: Upload Debug APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: LASAK-CHAT-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: LASAK-CHAT-debug.apk
 
       - name: Build Signed Release APK
         run: |
@@ -154,31 +156,43 @@ jobs:
             } >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
+          cp app/build/outputs/apk/release/app-release.apk LASAK-CHAT.apk
+          ls -lh LASAK-CHAT.apk
+
+      - name: Verify APK Signatures & Summary
+        run: |
+          APKSIGNER="$(find "$ANDROID_HOME/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -n "$APKSIGNER" ] && [ -x "$APKSIGNER" ]; then
+            echo "Verifying LASAK-CHAT.apk signature..."
+            "$APKSIGNER" verify --print-certs LASAK-CHAT.apk | head -n 15 || true
+          fi
+          {
+            echo "### LASAK CHAT APK Build Summary"
+            echo "- Release APK (siap instal): \`LASAK-CHAT.apk\` (mode signing: \`${{ steps.signing.outputs.mode }}\`)"
+            echo "- Debug APK (cocok dengan SHA-1 Firebase Google Sign-In): \`LASAK-CHAT-debug.apk\`"
+            echo "- Unduh langsung tanpa unzip di halaman **Releases** repositori GitHub."
+            if [ "${{ steps.signing.outputs.mode }}" = "auto-generated" ]; then
+              echo "- Auto-generated Release SHA-1: \`${{ steps.signing.outputs.sha1 }}\`"
+              echo "- Catatan: Untuk Google Sign-In langsung di HP tanpa daftar SHA-1 baru, instal \`LASAK-CHAT-debug.apk\`. Jika ingin memakai \`LASAK-CHAT.apk\` dengan Google Sign-In, tambahkan SHA-1 di atas ke Firebase Console."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload Signed Release APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: LASAK-CHAT-release-apk
-          path: app/build/outputs/apk/release/app-release.apk
+          name: LASAK-CHAT-apk
+          path: LASAK-CHAT.apk
 
-      - name: Verify APK Outputs & Summary
-        run: |
-          ls -lh app/build/outputs/apk/debug/app-debug.apk
-          ls -lh app/build/outputs/apk/release/app-release.apk
-          {
-            echo "### LASAK CHAT APK Build Summary"
-            echo "- Release APK: \`app-release.apk\` (mode signing: \`${{ steps.signing.outputs.mode }}\`)"
-            echo "- Debug APK: \`app-debug.apk\`"
-            if [ "${{ steps.signing.outputs.mode }}" = "auto-generated" ]; then
-              echo "- Auto-generated Release SHA-1: \`${{ steps.signing.outputs.sha1 }}\`"
-              echo "- Catatan: Untuk Google Sign-In langsung tanpa daftar SHA-1 baru, gunakan \`LASAK-CHAT-debug-apk\` (memakai \`debug.keystore\` proyek). Untuk update Play Store atau update aplikasi tanpa uninstall, atur secret \`KEYSTORE_BASE64\`, \`STORE_PASSWORD\`, dan \`KEY_PASSWORD\`."
-            fi
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Publish GitHub Release on Tag
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Publish Direct Download Release (LASAK-CHAT.apk)
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'latest' }}
+          name: ${{ startsWith(github.ref, 'refs/tags/v') && format('LASAK CHAT {0}', github.ref_name) || 'LASAK CHAT APK Terbaru' }}
+          make_latest: 'true'
+          body: |
+            Hasil build otomatis **LASAK CHAT** (native Android Kotlin + Jetpack Compose):
+            - **LASAK-CHAT.apk** — APK mode Release (sudah ditandatangani otomatis, siap langsung diunduh dan diinstal di HP Android).
+            - **LASAK-CHAT-debug.apk** — APK mode Debug (memakai SHA-1 `debug.keystore` proyek yang sudah terdaftar di Firebase untuk Google Sign-In langsung).
           files: |
-            app/build/outputs/apk/release/app-release.apk
-            app/build/outputs/apk/debug/app-debug.apk
+            LASAK-CHAT.apk
+            LASAK-CHAT-debug.apk
