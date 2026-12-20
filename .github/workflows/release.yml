@@ -31,35 +31,97 @@ jobs:
       - name: Ensure Android SDK Licenses Accepted
         run: |
           if [ -n "$ANDROID_HOME" ] && [ -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ]; then
-            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses || true
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
           fi
 
       - name: Prepare Gradle Command & Debug Keystore
         id: prep
         run: |
           if [ ! -f debug.keystore ]; then
-            if [ -f debug.keystore.base64 ]; then
-              base64 -d debug.keystore.base64 > debug.keystore
+            if [ -f debug.keystore.base64 ] && tr -d '\r\n[:space:]' < debug.keystore.base64 | base64 -d > debug.keystore && [ -s debug.keystore ]; then
               echo "Restored debug.keystore from debug.keystore.base64"
             else
-              keytool -genkeypair -v -keystore debug.keystore \
+              rm -f debug.keystore
+              keytool -genkeypair -noprompt \
+                -keystore debug.keystore \
                 -alias androiddebugkey -storepass android -keypass android \
                 -keyalg RSA -keysize 2048 -validity 10000 \
                 -dname "CN=Android Debug,O=Android,C=US"
-              echo "Generated fallback CI debug.keystore (no debug.keystore.base64 found)"
+              echo "Generated temporary CI debug.keystore"
             fi
           fi
 
           if [ -f gradlew ] && [ -f gradle/wrapper/gradle-wrapper.jar ]; then
             chmod +x gradlew
             echo "gradle_cmd=./gradlew" >> "$GITHUB_OUTPUT"
+            echo "Using repository Gradle wrapper (./gradlew)"
           else
-            echo "gradlew/gradle-wrapper.jar not present; using installed gradle CLI (9.3.1)"
             echo "gradle_cmd=gradle" >> "$GITHUB_OUTPUT"
+            echo "Using installed Gradle CLI (gradle)"
+            gradle --version
           fi
 
-      - name: Build Debug APK
-        run: ${{ steps.prep.outputs.gradle_cmd }} :app:assembleDebug --stacktrace --no-daemon
+      - name: Prepare Release Signing Keystore (Auto or Secret)
+        id: signing
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          SECRET_STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          SECRET_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          KEYSTORE_FILE="$GITHUB_WORKSPACE/my-upload-key.jks"
+          rm -f "$KEYSTORE_FILE"
+
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$SECRET_STORE_PASSWORD" ]; then
+            printf '%s' "$KEYSTORE_BASE64" | tr -d '\r\n[:space:]' | base64 -d > "$KEYSTORE_FILE"
+            FINAL_KEY_PASS="${SECRET_KEY_PASSWORD:-$SECRET_STORE_PASSWORD}"
+            echo "KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
+            echo "STORE_PASSWORD=$SECRET_STORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=$FINAL_KEY_PASS" >> "$GITHUB_ENV"
+            echo "mode=custom-secret" >> "$GITHUB_OUTPUT"
+            echo "Using release keystore from GitHub Secrets."
+          else
+            AUTO_PASS="$(openssl rand -hex 24)"
+            echo "::add-mask::$AUTO_PASS"
+            keytool -genkeypair -noprompt \
+              -keystore "$KEYSTORE_FILE" \
+              -storetype PKCS12 \
+              -alias upload \
+              -storepass "$AUTO_PASS" \
+              -keypass "$AUTO_PASS" \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=LASAK CHAT,O=LASAK,C=ID"
+            echo "KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
+            echo "STORE_PASSWORD=$AUTO_PASS" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=$AUTO_PASS" >> "$GITHUB_ENV"
+            echo "mode=auto-generated" >> "$GITHUB_OUTPUT"
+            echo "Auto-generated release keystore in CI (no secrets required)."
+            SHA1="$(keytool -list -v -keystore "$KEYSTORE_FILE" -storepass "$AUTO_PASS" -alias upload 2>/dev/null | awk -F'SHA1: ' '/SHA1:/{print $2; exit}')"
+            echo "sha1=$SHA1" >> "$GITHUB_OUTPUT"
+            echo "Auto-generated Release SHA-1: $SHA1"
+          fi
+
+      - name: Build Signed Release & Debug APKs
+        run: ${{ steps.prep.outputs.gradle_cmd }} :app:assembleRelease :app:assembleDebug --stacktrace --no-daemon
+
+      - name: Verify APK Outputs
+        run: |
+          ls -lh app/build/outputs/apk/release/app-release.apk
+          ls -lh app/build/outputs/apk/debug/app-debug.apk
+          {
+            echo "### LASAK CHAT APK Build Summary"
+            echo "- Release APK: \`app-release.apk\` (mode signing: \`${{ steps.signing.outputs.mode }}\`)"
+            echo "- Debug APK: \`app-debug.apk\`"
+            if [ "${{ steps.signing.outputs.mode }}" = "auto-generated" ]; then
+              echo "- Auto-generated Release SHA-1: \`${{ steps.signing.outputs.sha1 }}\`"
+              echo "- Catatan: Untuk Google Sign-In langsung tanpa daftar SHA-1 baru, gunakan \`LASAK-CHAT-debug-apk\` (memakai \`debug.keystore\` proyek). Untuk update Play Store atau update aplikasi tanpa uninstall, atur secret \`KEYSTORE_BASE64\`, \`STORE_PASSWORD\`, dan \`KEY_PASSWORD\`."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Signed Release APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LASAK-CHAT-release-apk
+          path: app/build/outputs/apk/release/app-release.apk
 
       - name: Upload Debug APK Artifact
         uses: actions/upload-artifact@v4
@@ -67,39 +129,8 @@ jobs:
           name: LASAK-CHAT-debug-apk
           path: app/build/outputs/apk/debug/app-debug.apk
 
-      - name: Verify Release Compile & Lint
-        run: ${{ steps.prep.outputs.gradle_cmd }} :app:compileReleaseKotlin :app:lintVitalRelease --stacktrace --no-daemon
-
-      - name: Decode Release Keystore (if configured)
-        id: keystore
-        env:
-          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
-        run: |
-          if [ -n "$KEYSTORE_BASE64" ]; then
-            echo "$KEYSTORE_BASE64" | base64 -d > my-upload-key.jks
-            echo "ready=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "ready=false" >> "$GITHUB_OUTPUT"
-            echo "Release keystore secret (KEYSTORE_BASE64) not set; skipping signed release APK packaging."
-          fi
-
-      - name: Build Signed Release APK
-        if: steps.keystore.outputs.ready == 'true'
-        env:
-          KEYSTORE_PATH: ${{ github.workspace }}/my-upload-key.jks
-          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: ${{ steps.prep.outputs.gradle_cmd }} :app:assembleRelease --stacktrace --no-daemon
-
-      - name: Upload Signed Release APK Artifact
-        if: steps.keystore.outputs.ready == 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: LASAK-CHAT-release-apk
-          path: app/build/outputs/apk/release/app-release.apk
-
       - name: Publish GitHub Release on Tag
-        if: startsWith(github.ref, 'refs/tags/v') && steps.keystore.outputs.ready == 'true'
+        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           files: |
