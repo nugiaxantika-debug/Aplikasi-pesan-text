@@ -28,17 +28,21 @@ jobs:
         with:
           gradle-version: '9.3.1'
 
-      - name: Ensure Android SDK Licenses Accepted
+      - name: Ensure Android SDK Licenses & Platform 37
         run: |
           if [ -n "$ANDROID_HOME" ] && [ -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ]; then
-            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+            SDKMGR="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+            yes | "$SDKMGR" --licenses > /dev/null 2>&1 || true
+            if [ ! -d "$ANDROID_HOME/platforms/android-37.0" ] && [ ! -d "$ANDROID_HOME/platforms/android-37" ]; then
+              "$SDKMGR" "platforms;android-37.0" "build-tools;37.0.0" || true
+            fi
           fi
 
       - name: Prepare Gradle Command & Debug Keystore
         id: prep
         run: |
           if [ ! -f debug.keystore ]; then
-            if [ -f debug.keystore.base64 ] && tr -d '\r\n[:space:]' < debug.keystore.base64 | base64 -d > debug.keystore && [ -s debug.keystore ]; then
+            if [ -f debug.keystore.base64 ] && tr -d '\r\n[:space:]' < debug.keystore.base64 | base64 -d > debug.keystore && [ -s debug.keystore ] && keytool -list -keystore debug.keystore -storepass android -alias androiddebugkey > /dev/null 2>&1; then
               echo "Restored debug.keystore from debug.keystore.base64"
             else
               rm -f debug.keystore
@@ -90,6 +94,7 @@ jobs:
               -keypass "$AUTO_PASS" \
               -keyalg RSA -keysize 2048 -validity 10000 \
               -dname "CN=LASAK CHAT,O=LASAK,C=ID"
+            keytool -list -keystore "$KEYSTORE_FILE" -storepass "$AUTO_PASS" -alias upload > /dev/null
             echo "KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
             echo "STORE_PASSWORD=$AUTO_PASS" >> "$GITHUB_ENV"
             echo "KEY_PASSWORD=$AUTO_PASS" >> "$GITHUB_ENV"
@@ -100,13 +105,66 @@ jobs:
             echo "Auto-generated Release SHA-1: $SHA1"
           fi
 
-      - name: Build Signed Release & Debug APKs
-        run: ${{ steps.prep.outputs.gradle_cmd }} :app:assembleRelease :app:assembleDebug --stacktrace --no-daemon
-
-      - name: Verify APK Outputs
+      - name: Build Debug APK
         run: |
-          ls -lh app/build/outputs/apk/release/app-release.apk
+          set -o pipefail
+          if ! ${{ steps.prep.outputs.gradle_cmd }} :app:assembleDebug \
+            --no-daemon --no-parallel --no-configuration-cache --no-build-cache \
+            -Dorg.gradle.workers.max=2 \
+            -Dorg.gradle.jvmargs="-Xmx3g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8" \
+            --console=plain 2>&1 | tee /tmp/debug-build.log; then
+            echo "========== RINGKASAN ERROR DEBUG =========="
+            awk '/\* What went wrong:/{p=1} /\* Try:/{p=0} p' /tmp/debug-build.log | head -n 40
+            echo "--- Baris error utama ---"
+            grep -nE "FAILED|^e: |Caused by:|Execution failed|Exception" /tmp/debug-build.log | head -n 30 || tail -n 40 /tmp/debug-build.log
+            {
+              echo "### Ringkasan Error Debug APK"
+              echo '```text'
+              awk '/\* What went wrong:/{p=1} /\* Try:/{p=0} p' /tmp/debug-build.log | head -n 40
+              grep -nE "FAILED|^e: |Caused by:|Execution failed" /tmp/debug-build.log | head -n 30
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+      - name: Upload Debug APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LASAK-CHAT-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Build Signed Release APK
+        run: |
+          set -o pipefail
+          if ! ${{ steps.prep.outputs.gradle_cmd }} :app:assembleRelease \
+            --no-daemon --no-parallel --no-configuration-cache --no-build-cache \
+            -Dorg.gradle.workers.max=2 \
+            -Dorg.gradle.jvmargs="-Xmx3g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8" \
+            --console=plain 2>&1 | tee /tmp/release-build.log; then
+            echo "========== RINGKASAN ERROR RELEASE =========="
+            awk '/\* What went wrong:/{p=1} /\* Try:/{p=0} p' /tmp/release-build.log | head -n 40
+            echo "--- Baris error utama ---"
+            grep -nE "FAILED|^e: |Caused by:|Execution failed|Exception" /tmp/release-build.log | head -n 30 || tail -n 40 /tmp/release-build.log
+            {
+              echo "### Ringkasan Error Release APK"
+              echo '```text'
+              awk '/\* What went wrong:/{p=1} /\* Try:/{p=0} p' /tmp/release-build.log | head -n 40
+              grep -nE "FAILED|^e: |Caused by:|Execution failed" /tmp/release-build.log | head -n 30
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+      - name: Upload Signed Release APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LASAK-CHAT-release-apk
+          path: app/build/outputs/apk/release/app-release.apk
+
+      - name: Verify APK Outputs & Summary
+        run: |
           ls -lh app/build/outputs/apk/debug/app-debug.apk
+          ls -lh app/build/outputs/apk/release/app-release.apk
           {
             echo "### LASAK CHAT APK Build Summary"
             echo "- Release APK: \`app-release.apk\` (mode signing: \`${{ steps.signing.outputs.mode }}\`)"
@@ -116,18 +174,6 @@ jobs:
               echo "- Catatan: Untuk Google Sign-In langsung tanpa daftar SHA-1 baru, gunakan \`LASAK-CHAT-debug-apk\` (memakai \`debug.keystore\` proyek). Untuk update Play Store atau update aplikasi tanpa uninstall, atur secret \`KEYSTORE_BASE64\`, \`STORE_PASSWORD\`, dan \`KEY_PASSWORD\`."
             fi
           } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Upload Signed Release APK Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: LASAK-CHAT-release-apk
-          path: app/build/outputs/apk/release/app-release.apk
-
-      - name: Upload Debug APK Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: LASAK-CHAT-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
 
       - name: Publish GitHub Release on Tag
         if: startsWith(github.ref, 'refs/tags/v')
