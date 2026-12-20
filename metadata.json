@@ -1,0 +1,6 @@
+{
+  "name": "LASAK CHAT",
+  "description": "Platform komunikasi sosial modern, chat real-time, grup, live streaming dengan mode Gratis & LIVE LOCK QRIS, langganan Premium, keamanan multi-akun, dan dasbor Admin.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
